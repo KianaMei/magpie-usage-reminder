@@ -10,8 +10,8 @@ import {
   parseTraeEntitlementResponse,
   parseWorkBuddyResourceRows,
 } from "../lib/adapters.mjs";
-import { buildLocalSnapshot, formatExportCsv, formatExportMarkdown } from "../lib/aggregator.mjs";
-import { DEFAULT_PREFS } from "../lib/prefs.mjs";
+import { buildDailySchedule, buildLocalSnapshot, formatExportCsv, formatExportMarkdown } from "../lib/aggregator.mjs";
+import { DEFAULT_PREFS, normalizePrefs } from "../lib/prefs.mjs";
 import { startServer } from "../lib/server.mjs";
 
 const NOW = Date.parse("2026-12-31T12:00:00Z"); // 2026-12-31 20:00:00 UTC+8
@@ -406,7 +406,8 @@ test("HTTP server: zero secret leakage, single-flight refresh, prefs isolation, 
     assert.ok(!mdText.includes(secretAccess));
 
     const csvText = await (await fetch(`${base}/api/export?format=csv`)).text();
-    assert.ok(csvText.includes("Check-in Bonus Credits"));
+    assert.ok(csvText.includes("2026-12-31"));
+    assert.ok(csvText.includes("485"));
     assert.ok(!csvText.includes(secretAccess));
 
     const diskCache = fs.readFileSync(path.join(tmpDir, "usage-reminder", "details-cache.json"), "utf8");
@@ -425,7 +426,7 @@ test("HTTP server: zero secret leakage, single-flight refresh, prefs isolation, 
   }
 });
 
-test("formatExportMarkdown and formatExportCsv support permanentOnly filter", () => {
+test("formatExportMarkdown and formatExportCsv output daily rows and support permanentOnly filter", () => {
   const snap = buildLocalSnapshot({
     state: {
       host: "box",
@@ -461,10 +462,99 @@ test("formatExportMarkdown and formatExportCsv support permanentOnly filter", ()
   });
 
   const mdPerm = formatExportMarkdown(snap, { permanentOnly: true });
-  assert.ok(mdPerm.includes("签到包"));
+  assert.ok(mdPerm.includes("| 2026-12-31 |"));
+  assert.ok(mdPerm.includes("| 100 | 永久过期 |"));
   assert.ok(!mdPerm.includes("月度包"));
 
+  const mdAll = formatExportMarkdown(snap, { permanentOnly: false });
+  assert.ok(mdAll.includes("| 200 | 永久 100 + 重置 100 |"));
+
   const csvAll = formatExportCsv(snap, { permanentOnly: false });
-  assert.ok(csvAll.includes("签到包"));
-  assert.ok(csvAll.includes("月度包"));
+  assert.ok(csvAll.includes("2026-12-31"));
+  assert.ok(csvAll.includes("mixed"));
+});
+
+test("buildDailySchedule merges same-day lots, skips empty days, and isolates permanent credits", () => {
+  const { days, permanentRemain } = buildDailySchedule(
+    [
+      { name: "Check-in", remain: 544.08, unit: "credits", expiresAt: "2026-12-31T15:59:59Z", kind: "expire" },
+      { name: "Free Plan", remain: 100, unit: "credits", expiresAt: "2026-12-31T15:59:59Z", kind: "reset" },
+      { name: "Bonus", remain: 250, unit: "credits", expiresAt: "2027-01-05T01:41:22Z", kind: "expire" },
+      { name: "Long term", remain: 7770, unit: "credits", expiresAt: null, kind: "permanent" },
+    ],
+    NOW
+  );
+  assert.equal(days.length, 2);
+  assert.equal(days[0].date, "2026-12-31");
+  assert.equal(days[0].total, 644.08);
+  assert.equal(days[0].expire, 544.08);
+  assert.equal(days[0].reset, 100);
+  assert.equal(days[0].kind, "mixed");
+  assert.equal(days[1].date, "2027-01-05");
+  assert.equal(days[1].total, 250);
+  assert.equal(days[1].kind, "expire");
+  assert.equal(permanentRemain, 7770);
+});
+
+test("Doubao Chinese credit windows and locally-lapsed Doubao accounts stay in credits tab and are not auto-hidden", () => {
+  // v1 legacy prefs should migrate hideLapsed to false
+  const migrated = normalizePrefs({ staleDays: 7, hideLapsed: true, hideDisabled: true });
+  assert.equal(migrated.hideLapsed, false);
+  assert.equal(migrated.hideDisabled, false);
+
+  const snap = buildLocalSnapshot({
+    state: {
+      host: "box",
+      version: "0.1.8118",
+      quotas: {
+        "doubao/remote-active": {
+          at: new Date(NOW).toISOString(),
+          quota: {
+            provider: "doubao",
+            name: "豆荚",
+            user: "remote-active",
+            plan: "豆包工作（赠送）",
+            windows: [
+              { name: "订阅额度", amount: 100, limit: 500, unit: "积分", resetsAt: "2027-01-10T15:59:59Z" },
+              { name: "活动赠送", amount: 200, limit: 1600, unit: "积分", runsOutAt: "2027-01-03T15:59:59Z", runsOut: 1400 },
+              { name: "每日签到（今日已签）", usedNote: "已领取" },
+            ],
+            readAt: new Date(NOW).toISOString(),
+          },
+        },
+      },
+      logins: [
+        { id: "d1", agent: "plugin:doubao", user: "ze · Edge 登录", on: true, home: "doubao", lapsed: "expired" },
+        { id: "d2", agent: "plugin:doubao-work", user: "豆包工作 · 嘟嘟大魔王", on: true, home: "doubao-work" },
+      ],
+      providers: [],
+      pluginProviders: [
+        { id: "doubao", name: "豆荚" },
+        { id: "doubao-work", name: "豆包工作" },
+      ],
+      creditsDaily: {},
+      wbPlusSnapshot: null,
+    },
+    prefs: migrated,
+    now: NOW,
+  });
+
+  const activeDoubao = snap.accounts.find((a) => a.user === "remote-active");
+  assert.equal(activeDoubao.category, "credits");
+  assert.equal(activeDoubao.summary.remain, 1800);
+  assert.equal(activeDoubao.summary.total, 2100);
+  assert.equal(activeDoubao.dailySchedule.length, 2);
+  assert.equal(activeDoubao.dailySchedule[0].date, "2027-01-03");
+  assert.equal(activeDoubao.dailySchedule[0].expire, 1400);
+  assert.equal(activeDoubao.dailySchedule[1].date, "2027-01-10");
+  assert.equal(activeDoubao.dailySchedule[1].reset, 400);
+
+  const lapsedDoubao = snap.accounts.find((a) => a.user === "ze · Edge 登录");
+  assert.equal(lapsedDoubao.category, "credits");
+  assert.equal(lapsedDoubao.isStale, false);
+  assert.equal(lapsedDoubao.lapsed, true);
+
+  const doubaoWork = snap.accounts.find((a) => a.provider === "doubao-work");
+  assert.equal(doubaoWork.category, "credits");
+  assert.equal(doubaoWork.isStale, false);
 });

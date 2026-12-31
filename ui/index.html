@@ -70,33 +70,33 @@
     <section class="controls">
       <nav class="tabs" id="tabs" role="tablist">
         <button type="button" class="tab active" data-tab="credits">积分与到期 <span class="tab-n" id="cnt-credits">0</span></button>
-        <button type="button" class="tab" data-tab="timeline">到期时间轴 <span class="tab-n" id="cnt-timeline">0</span></button>
+        <button type="button" class="tab" data-tab="timeline">每日到期表 <span class="tab-n" id="cnt-timeline">0</span></button>
         <button type="button" class="tab" data-tab="cycle">周期限额 <span class="tab-n" id="cnt-cycle">0</span></button>
         <button type="button" class="tab" data-tab="balance">余额钱包 <span class="tab-n" id="cnt-balance">0</span></button>
       </nav>
 
       <div class="toolbar">
-        <input type="search" id="search-input" class="input" placeholder="搜索账号、供应商、积分包或机器...">
+        <input type="search" id="search-input" class="input" placeholder="搜索账号、供应商或机器...">
         <select id="provider-filter" class="select" aria-label="按供应商筛选">
           <option value="">全部供应商</option>
         </select>
         <select id="sort-select" class="select" aria-label="排序方式">
           <option value="soonest">最近到期优先</option>
-          <option value="expiringAmount">即将过期分数降序</option>
+          <option value="expiringAmount">当日到期分数降序</option>
           <option value="remaining">总剩余降序</option>
           <option value="provider">按供应商分组</option>
         </select>
-        <label class="toggle-pill" title="只看永久过期的赠送/签到/加量积分，隐藏月度自动重置额度">
+        <label class="toggle-pill" title="只看永久过期的积分，隐藏月度自动重置额度">
           <input type="checkbox" id="chk-permanent-only">
           <span>只看永久过期</span>
         </label>
-        <label class="toggle-pill" title="自动隐藏超过设定天数未更新的陈旧缓存">
+        <label class="toggle-pill" title="仅过滤非积分型陈旧缓存（WorkBuddy/Trae/小浣熊/豆包等积分供应商永不自动隐藏）">
           <input type="checkbox" id="chk-hide-stale">
-          <span id="lbl-hide-stale">过滤僵尸缓存</span>
+          <span id="lbl-hide-stale">过滤陈旧缓存</span>
         </label>
-        <label class="toggle-pill" title="自动隐藏登录已失效或已关闭的账号">
+        <label class="toggle-pill" title="默认不隐藏，方便保留豆包等在其他 Magpie 已登录的账号">
           <input type="checkbox" id="chk-hide-lapsed">
-          <span>过滤失效/停用</span>
+          <span>隐藏本机失效号</span>
         </label>
         <button type="button" class="btn btn-sm" id="btn-clear-bucket" hidden>清除时间筛选</button>
       </div>

@@ -1,6 +1,7 @@
 (() => {
   const DAY_MS = 86400_000;
   const HOUR_MS = 3600_000;
+  const BEIJING_MS = 8 * HOUR_MS;
 
   // Apply theme tokens forwarded by Magpie boot page
   function applyThemeFromQuery() {
@@ -30,7 +31,6 @@
 
   applyThemeFromQuery();
 
-  // Application state
   const state = {
     snapshot: null,
     prefs: {
@@ -38,15 +38,15 @@
       hiddenProviders: [],
       staleDays: 7,
       hideStale: true,
-      hideLapsed: true,
-      hideDisabled: true,
+      hideLapsed: false,
+      hideDisabled: false,
       permanentOnly: false,
       defaultTab: "credits",
       sortBy: "soonest",
       remoteNodes: [],
     },
     activeTab: "credits",
-    activeBucket: null, // null | "h24" | "d3" | "d7" | "d30"
+    activeBucket: null,
     search: "",
     providerFilter: "",
     expanded: new Set(),
@@ -56,7 +56,6 @@
     toastTimer: null,
   };
 
-  // DOM refs
   const $ = (id) => document.getElementById(id);
 
   function esc(s) {
@@ -76,20 +75,35 @@
     return num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
+  function beijingDateStr(ms) {
+    return new Date(ms + BEIJING_MS).toISOString().slice(0, 10);
+  }
+
+  function fmtDayLabel(dateStr) {
+    if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr || "-";
+    const todayStr = beijingDateStr(Date.now());
+    const tomorrowStr = beijingDateStr(Date.now() + DAY_MS);
+    const dayAfterStr = beijingDateStr(Date.now() + 2 * DAY_MS);
+    const [, m, d] = dateStr.split("-");
+    const md = `${Number(m)}月${Number(d)}日`;
+    if (dateStr === todayStr) return `今天（${md}）`;
+    if (dateStr === tomorrowStr) return `明天（${md}）`;
+    if (dateStr === dayAfterStr) return `后天（${md}）`;
+    return md;
+  }
+
   function fmtTimeUtc8(iso) {
     if (!iso) return "-";
     const ms = Date.parse(iso);
     if (!Number.isFinite(ms)) return "-";
-    const d = new Date(ms + 8 * HOUR_MS);
-    return d.toISOString().slice(0, 19).replace("T", " ");
+    return new Date(ms + BEIJING_MS).toISOString().slice(0, 19).replace("T", " ");
   }
 
   function fmtShortTime(iso) {
     if (!iso) return "-";
     const ms = Date.parse(iso);
     if (!Number.isFinite(ms)) return "-";
-    const d = new Date(ms + 8 * HOUR_MS);
-    return d.toISOString().slice(5, 16).replace("T", " ");
+    return new Date(ms + BEIJING_MS).toISOString().slice(5, 16).replace("T", " ");
   }
 
   function fmtCountdown(iso) {
@@ -118,6 +132,19 @@
     if (diff < HOUR_MS) return `${Math.floor(diff / 60_000)} 分钟前`;
     if (diff < DAY_MS) return `${Math.floor(diff / HOUR_MS)} 小时前`;
     return `${Math.floor(diff / DAY_MS)} 天前`;
+  }
+
+  function renderDayKindPill(day, permanentOnly) {
+    if (permanentOnly) {
+      return `<span class="pill pill-expire">永久过期</span>`;
+    }
+    if (day.kind === "mixed") {
+      return `<span class="pill pill-expire">永久 ${fmtNum(day.expire)}</span> <span class="pill pill-reset">重置 ${fmtNum(day.reset)}</span>`;
+    }
+    if (day.kind === "expire") {
+      return `<span class="pill pill-expire">永久过期</span>`;
+    }
+    return `<span class="pill pill-reset">周期重置</span>`;
   }
 
   function showToast(msg, { undo = null, duration = 3400 } = {}) {
@@ -191,7 +218,7 @@
       if (data.snapshot) state.snapshot = data.snapshot;
       const r = data.results?.[0];
       if (r?.ok) {
-        showToast(r.skipped ? `${key}：${r.reason}` : `已刷新 ${key}（${r.lots} 批明细，剩余 ${fmtNum(r.remain)}）`);
+        showToast(r.skipped ? `${key}：${r.reason}` : `已刷新 ${key}（剩余 ${fmtNum(r.remain)}）`);
       } else {
         showToast(`刷新 ${key} 失败：${r?.error || "未知错误"}`, { duration: 4800 });
       }
@@ -243,6 +270,12 @@
     return acc.soonest;
   }
 
+  function getVisibleSchedule(acc) {
+    const raw = Array.isArray(acc.dailySchedule) ? acc.dailySchedule : [];
+    if (!state.prefs.permanentOnly) return raw;
+    return raw.filter((d) => d.expire > 0);
+  }
+
   function getVisibleAccounts(categoryFilter) {
     const snap = state.snapshot;
     if (!snap) return { visible: [], filteredOut: [] };
@@ -269,13 +302,12 @@
       if (state.providerFilter && acc.provider !== state.providerFilter) continue;
 
       if (q) {
-        const lotNames = (acc.lots || []).map((l) => l.name).join(" ");
-        const hay = `${acc.provider} ${acc.providerName} ${acc.user} ${acc.nodeName} ${acc.plan || ""} ${lotNames}`.toLowerCase();
+        const hay = `${acc.provider} ${acc.providerName} ${acc.user} ${acc.nodeName} ${acc.plan || ""}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
 
       if (state.prefs.permanentOnly && categoryFilter === "credits") {
-        const hasPerm = (acc.lots || []).some((l) => l.kind === "expire" && l.remain > 0);
+        const hasPerm = getVisibleSchedule(acc).length > 0;
         if (!hasPerm) continue;
       }
 
@@ -302,10 +334,11 @@
         const sb = getSoonestForAccount(b);
         return (sb?.amount ?? -1) - (sa?.amount ?? -1);
       }
-      // soonest
+      // soonest: accounts with upcoming expiry first, then accounts awaiting sync/login
       const ta = getSoonestForAccount(a)?.at ? Date.parse(getSoonestForAccount(a).at) : Infinity;
       const tb = getSoonestForAccount(b)?.at ? Date.parse(getSoonestForAccount(b).at) : Infinity;
-      return ta - tb || (b.summary?.remain ?? 0) - (a.summary?.remain ?? 0);
+      if (ta !== tb) return ta - tb;
+      return (b.summary?.remain ?? -1) - (a.summary?.remain ?? -1);
     });
 
     return { visible, filteredOut };
@@ -318,14 +351,14 @@
     const bucketMax = bucketLimitMs(state.activeBucket);
     const now = Date.now();
     return (snap.expiringEvents || []).filter((e) => {
-      if (state.prefs.permanentOnly && e.kind !== "expire") return false;
+      if (state.prefs.permanentOnly && !(e.expire > 0)) return false;
       if (state.providerFilter && e.provider !== state.providerFilter) return false;
       if (bucketMax !== null) {
         const delta = Date.parse(e.expiresAt) - now;
         if (!(delta > 0 && delta <= bucketMax)) return false;
       }
       if (q) {
-        const hay = `${e.provider} ${e.providerName} ${e.user} ${e.lotName} ${e.nodeName}`.toLowerCase();
+        const hay = `${e.provider} ${e.providerName} ${e.user} ${e.nodeName} ${e.date}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -350,7 +383,6 @@
     rc.textContent = String(enabledRemotes.length);
     rc.hidden = enabledRemotes.length === 0;
 
-    // Buckets
     for (const key of ["h24", "d3", "d7", "d30"]) {
       const b = snap.buckets?.[key] || { permanent: 0, reset: 0, accountCount: 0 };
       const card = document.querySelector(`.bucket-card[data-bucket="${key}"]`);
@@ -363,14 +395,12 @@
 
     $("btn-clear-bucket").hidden = !state.activeBucket;
 
-    // Sync control values
     $("chk-permanent-only").checked = Boolean(state.prefs.permanentOnly);
     $("chk-hide-stale").checked = Boolean(state.prefs.hideStale);
-    $("chk-hide-lapsed").checked = Boolean(state.prefs.hideLapsed && state.prefs.hideDisabled);
-    $("lbl-hide-stale").textContent = `过滤僵尸缓存 (${state.prefs.staleDays}天)`;
+    $("chk-hide-lapsed").checked = Boolean(state.prefs.hideLapsed);
+    $("lbl-hide-stale").textContent = `过滤陈旧缓存 (${state.prefs.staleDays}天)`;
     $("sort-select").value = state.prefs.sortBy || "soonest";
 
-    // Sync tabs active state & counts
     for (const btn of document.querySelectorAll(".tab")) {
       btn.classList.toggle("active", btn.dataset.tab === state.activeTab);
     }
@@ -379,7 +409,6 @@
     $("cnt-cycle").textContent = String(getVisibleAccounts("cycle").visible.length);
     $("cnt-balance").textContent = String(getVisibleAccounts("balance").visible.length);
 
-    // Populate provider dropdown
     const provMap = new Map();
     for (const acc of snap.accounts || []) {
       if (!provMap.has(acc.provider)) provMap.set(acc.provider, acc.providerName);
@@ -392,7 +421,6 @@
     }
     sel.innerHTML = opts.join("");
 
-    // Remote banner
     const rb = $("remote-banner");
     const rs = snap.remoteStatuses || [];
     if (rs.length > 0) {
@@ -418,7 +446,7 @@
 
     if (!visible.length) {
       return {
-        html: `<div class="empty-state">当前筛选条件下没有积分到期类账号。<br>可尝试取消“只看永久过期”或清除时间桶筛选。</div>`,
+        html: `<div class="empty-state">当前筛选条件下没有积分账号。<br>可尝试取消“只看永久过期”或清除时间桶筛选。</div>`,
         filteredOut,
       };
     }
@@ -427,14 +455,15 @@
       const expanded = state.expanded.has(acc.id);
       const refreshing = state.refreshingKeys.has(acc.key);
       const soon = getSoonestForAccount(acc);
-      const cd = soon?.at ? fmtCountdown(soon.at) : { text: "无明确到期", cls: "" };
-      const lots = (acc.lots || []).filter((l) => !state.prefs.permanentOnly || l.kind === "expire");
+      const days = getVisibleSchedule(acc);
+      const cd = soon?.at ? fmtCountdown(soon.at) : null;
 
-      const statusPill =
-        acc.status === "error"
-          ? `<span class="pill pill-expire" title="${esc(acc.error || "")}">异常</span>`
-          : acc.status === "stale"
-            ? `<span class="pill pill-warn">陈旧 (${acc.ageDays ?? "?"}天)</span>`
+      const statusPill = acc.lapsed
+        ? `<span class="pill pill-warn" title="${esc(acc.lapsedReason || "本机登录已失效")}">本机已退出</span>`
+        : !acc.enabled
+          ? `<span class="pill pill-muted">本机已关闭</span>`
+          : acc.status === "error"
+            ? `<span class="pill pill-expire" title="${esc(acc.error || "")}">异常</span>`
             : "";
 
       const sourceTag =
@@ -445,15 +474,30 @@
             : "";
 
       const kindPill = soon
-        ? soon.kind === "expire"
-          ? `<span class="pill pill-expire">永久过期</span>`
-          : `<span class="pill pill-reset">周期重置</span>`
-        : `<span class="pill pill-muted">长期</span>`;
+        ? renderDayKindPill(soon, state.prefs.permanentOnly)
+        : acc.summary?.permanentRemain > 0
+          ? `<span class="pill pill-perm">长期有效</span>`
+          : `<span class="pill pill-muted">暂无到期</span>`;
+
+      const remainCell =
+        acc.summary?.remain !== null && acc.summary?.remain !== undefined
+          ? `<strong>${fmtNum(acc.summary.remain)}</strong>${
+              acc.summary.total ? `<span style="color:var(--muted)"> / ${fmtNum(acc.summary.total)}</span>` : ""
+            }${
+              acc.summary.todayUsed
+                ? `<div style="font-size:11px;color:var(--muted)">今日 -${fmtNum(acc.summary.todayUsed)}</div>`
+                : ""
+            }${
+              acc.summary.permanentRemain > 0 && days.length > 0
+                ? `<div style="font-size:11px;color:var(--muted)">含长期 ${fmtNum(acc.summary.permanentRemain)}</div>`
+                : ""
+            }`
+          : `<span style="color:var(--muted)">-</span>`;
 
       const mainRow = `
-        <tr class="main-row" data-acc-id="${esc(acc.id)}">
+        <tr class="main-row${acc.lapsed ? " dimmed" : ""}" data-acc-id="${esc(acc.id)}">
           <td>
-            <button type="button" class="expand-btn" data-expand="${esc(acc.id)}" aria-label="展开批次明细">${expanded ? "▼" : "▶"}</button>
+            <button type="button" class="expand-btn" data-expand="${esc(acc.id)}" aria-label="展开每日到期表">${expanded ? "▼" : "▶"}</button>
           </td>
           <td>
             <div class="acc-cell">
@@ -466,19 +510,15 @@
                 <span>${esc(acc.providerName)}</span>
                 ${acc.plan ? `<span>· ${esc(acc.plan)}</span>` : ""}
                 ${sourceTag}
-                <span>· ${lots.length} 批</span>
+                ${days.length > 0 ? `<span>· ${days.length} 天有到期</span>` : ""}
               </div>
             </div>
           </td>
-          <td class="r num">
-            <strong>${fmtNum(acc.summary?.remain)}</strong>
-            ${acc.summary?.total ? `<span style="color:var(--muted)"> / ${fmtNum(acc.summary.total)}</span>` : ""}
-            ${acc.summary?.todayUsed ? `<div style="font-size:11px;color:var(--muted)">今日 -${fmtNum(acc.summary.todayUsed)}</div>` : ""}
-          </td>
+          <td class="r num">${remainCell}</td>
           <td>
             <div class="expiry-cell">
-              <span class="expiry-time num">${soon?.at ? fmtShortTime(soon.at) : "-"}</span>
-              <span class="expiry-rel ${cd.cls}">${esc(cd.text)}</span>
+              <span class="expiry-time">${soon?.date ? esc(fmtDayLabel(soon.date)) : "-"}</span>
+              <span class="expiry-rel ${cd?.cls || ""}">${cd ? esc(cd.text) : acc.lapsed ? "其他 Magpie 可用" : "无近期到期"}</span>
             </div>
           </td>
           <td class="r num">
@@ -488,9 +528,9 @@
           <td class="r">
             <div class="row-actions">
               ${
-                acc.canRefresh
+                acc.canRefresh && !acc.lapsed
                   ? `<button type="button" class="btn btn-sm" data-refresh-key="${esc(acc.key)}"${refreshing ? " disabled" : ""}>${refreshing ? "刷新中..." : "刷新"}</button>`
-                  : `<span class="pill pill-muted" title="自动跟随 Magpie 本地 quotas.json 更新">跟随Magpie</span>`
+                  : `<span class="pill pill-muted" title="跟随 Magpie quotas.json 自动同步">跟随Magpie</span>`
               }
               <button type="button" class="btn btn-sm btn-ghost" data-hide-id="${esc(acc.key)}" data-hide-name="${esc(acc.user)}">隐藏</button>
             </div>
@@ -500,34 +540,31 @@
 
       if (!expanded) return mainRow;
 
-      const lotRows = lots.length
-        ? lots
-            .map((l) => {
-              const lcd = l.expiresAt ? fmtCountdown(l.expiresAt) : { text: "无期限", cls: "" };
-              const lkind =
-                l.kind === "expire"
-                  ? `<span class="pill pill-expire">永久过期</span>`
-                  : l.kind === "reset"
-                    ? `<span class="pill pill-reset">周期重置</span>`
-                    : `<span class="pill pill-perm">长期有效</span>`;
+      const dayRows = days.length
+        ? days
+            .map((d) => {
+              const dcd = fmtCountdown(d.earliestAt);
+              const amt = state.prefs.permanentOnly ? d.expire : d.total;
               return `
                 <tr>
-                  <td>
-                    <strong>${esc(l.name)}</strong>
-                    ${l.grantCount > 1 ? `<span class="pill pill-muted">${l.grantCount} 笔合并</span>` : ""}
-                    ${l.note ? `<div style="font-size:11px;color:var(--muted)">${esc(l.note)}</div>` : ""}
-                  </td>
-                  <td class="r num">
-                    <strong>${fmtNum(l.remain)}</strong>${l.total ? ` <span style="color:var(--muted)">/ ${fmtNum(l.total)}</span>` : ""}
-                  </td>
-                  <td class="num">${l.expiresAt ? fmtTimeUtc8(l.expiresAt) : "-"}</td>
-                  <td><span class="expiry-rel ${lcd.cls}">${esc(lcd.text)}</span></td>
-                  <td>${lkind}</td>
+                  <td><strong>${esc(fmtDayLabel(d.date))}</strong> <span class="num" style="color:var(--muted);font-size:11px">${esc(d.date)}</span></td>
+                  <td class="r num"><strong>${fmtNum(amt)}</strong></td>
+                  <td><span class="expiry-rel ${dcd.cls}">${esc(dcd.text)}</span></td>
+                  <td>${renderDayKindPill(d, state.prefs.permanentOnly)}</td>
                 </tr>
               `;
             })
             .join("")
-        : `<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无逐笔批次明细（点击右侧“刷新”拉取上游积分包）</td></tr>`;
+        : `<tr><td colspan="4" style="color:var(--muted);text-align:center;">${
+            acc.lapsed
+              ? "本机登录已退出；在其他已登录该账号的 Magpie 中安装或接入多机汇总后将自动显示每日到期明细。"
+              : "暂无按日到期积分（点击右侧“刷新”可拉取最新上游明细）"
+          }</td></tr>`;
+
+      const footLeft =
+        acc.summary?.permanentRemain > 0
+          ? `另有长期不过期积分：${fmtNum(acc.summary.permanentRemain)}`
+          : `共 ${days.length} 天有积分到期`;
 
       const detailRow = `
         <tr class="detail-row">
@@ -536,18 +573,17 @@
               <table class="lots-table">
                 <thead>
                   <tr>
-                    <th>积分包 / 批次</th>
-                    <th class="r">剩余 / 总额</th>
-                    <th>精确到期时间 (UTC+8)</th>
+                    <th>到期日期</th>
+                    <th class="r">到期积分</th>
                     <th>倒计时</th>
                     <th>性质</th>
                   </tr>
                 </thead>
-                <tbody>${lotRows}</tbody>
+                <tbody>${dayRows}</tbody>
               </table>
               <div class="lots-foot">
-                <span>Magpie 快照：${fmtAge(acc.readAt)}（${esc(acc.readAt ? fmtTimeUtc8(acc.readAt) : "-")}）</span>
-                <span>明细来源：${esc(acc.detailSource)}${acc.detailAt ? ` · ${fmtAge(acc.detailAt)}` : ""}</span>
+                <span>${esc(footLeft)}</span>
+                <span>更新于 ${fmtAge(acc.detailAt || acc.readAt)}</span>
               </div>
             </div>
           </td>
@@ -567,7 +603,7 @@
                 <th>账号 / 供应商</th>
                 <th class="r">剩余 / 总额</th>
                 <th>最近到期</th>
-                <th class="r">本批到期</th>
+                <th class="r">当日到期</th>
                 <th>性质</th>
                 <th class="r">操作</th>
               </tr>
@@ -587,7 +623,7 @@
 
     if (!events.length) {
       return {
-        html: `<div class="empty-state">当前条件下没有即将到期的积分批次。</div>`,
+        html: `<div class="empty-state">当前条件下没有即将到期的积分。</div>`,
         filteredOut,
       };
     }
@@ -595,15 +631,12 @@
     const rows = events
       .map((e) => {
         const cd = fmtCountdown(e.expiresAt);
-        const kindPill =
-          e.kind === "expire"
-            ? `<span class="pill pill-expire">永久过期</span>`
-            : `<span class="pill pill-reset">周期重置</span>`;
+        const amt = state.prefs.permanentOnly ? e.expire : e.remain;
         return `
           <tr class="main-row">
             <td>
               <div class="expiry-cell">
-                <span class="expiry-time num">${fmtTimeUtc8(e.expiresAt)}</span>
+                <span class="expiry-time">${esc(fmtDayLabel(e.date))} <span class="num" style="color:var(--muted);font-size:11px">${esc(e.date)}</span></span>
                 <span class="expiry-rel ${cd.cls}">${esc(cd.text)}</span>
               </div>
             </td>
@@ -611,23 +644,15 @@
               <strong>${esc(e.user)}</strong>
               <div class="acc-meta">${esc(e.providerName)}${hasMultiNode ? ` · ${esc(e.nodeName)}` : ""}</div>
             </td>
-            <td>
-              ${esc(e.lotName)}
-              ${e.grantCount > 1 ? `<span class="pill pill-muted">${e.grantCount} 笔</span>` : ""}
-              ${e.note ? `<div style="font-size:11px;color:var(--muted)">${esc(e.note)}</div>` : ""}
-            </td>
-            <td class="r num">
-              <strong>${fmtNum(e.remain)}</strong>
-              ${e.total ? `<span style="color:var(--muted)"> / ${fmtNum(e.total)}</span>` : ""}
-            </td>
-            <td>${kindPill}</td>
+            <td class="r num"><strong>${fmtNum(amt)}</strong></td>
+            <td>${renderDayKindPill(e, state.prefs.permanentOnly)}</td>
           </tr>
         `;
       })
       .join("");
 
-    const totalPerm = events.filter((e) => e.kind === "expire").reduce((s, e) => s + (e.remain || 0), 0);
-    const totalReset = events.filter((e) => e.kind === "reset").reduce((s, e) => s + (e.remain || 0), 0);
+    const totalPerm = events.reduce((s, e) => s + (e.expire || 0), 0);
+    const totalReset = state.prefs.permanentOnly ? 0 : events.reduce((s, e) => s + (e.reset || 0), 0);
 
     const html = `
       <div class="card">
@@ -635,10 +660,9 @@
           <table>
             <thead>
               <tr>
-                <th>到期时间 (UTC+8)</th>
+                <th>到期日期</th>
                 <th>账号 / 供应商</th>
-                <th>积分包</th>
-                <th class="r">到期分数</th>
+                <th class="r">当日到期积分</th>
                 <th>性质</th>
               </tr>
             </thead>
@@ -646,8 +670,8 @@
           </table>
         </div>
         <div class="lots-foot">
-          <span>共 ${events.length} 笔到期计划</span>
-          <span class="num">永久过期合计：${fmtNum(totalPerm)} · 周期重置合计：${fmtNum(totalReset)}</span>
+          <span>共 ${events.length} 条每日到期记录</span>
+          <span class="num">永久过期合计：${fmtNum(totalPerm)}${totalReset > 0 ? ` · 周期重置合计：${fmtNum(totalReset)}` : ""}</span>
         </div>
       </div>
     `;
@@ -660,7 +684,7 @@
 
     if (!visible.length) {
       return {
-        html: `<div class="empty-state">当前条件下没有活跃的周期限额账号（陈旧或失效账号已自动过滤）。</div>`,
+        html: `<div class="empty-state">当前条件下没有周期限额账号。</div>`,
         filteredOut,
       };
     }
@@ -824,9 +848,9 @@
       const nStale = filtered.filter((a) => !a.hidden && !a.lapsed && a.enabled && a.isStale).length;
       foot.hidden = false;
       foot.innerHTML = `
-        <span>已自动过滤 <strong>${filtered.length}</strong> 条干扰数据（手动隐藏 ${nHidden} · 失效/停用 ${nLapsed} · 超 ${state.prefs.staleDays} 天僵尸缓存 ${nStale}）</span>
+        <span>已折叠 <strong>${filtered.length}</strong> 条非活跃条目（手动隐藏 ${nHidden} · 失效/停用 ${nLapsed} · 超 ${state.prefs.staleDays} 天陈旧缓存 ${nStale}）</span>
         <div class="inline-group">
-          <button type="button" class="btn btn-sm" id="btn-toggle-filtered">${state.showFilteredSection ? "收起已过滤条目" : "展开查看"}</button>
+          <button type="button" class="btn btn-sm" id="btn-toggle-filtered">${state.showFilteredSection ? "收起" : "展开查看"}</button>
           <button type="button" class="btn btn-sm" id="btn-open-hidden-from-foot">管理隐藏名单</button>
         </div>
       `;
@@ -836,7 +860,7 @@
             const reason = a.hidden
               ? "已手动隐藏"
               : a.lapsed
-                ? `登录失效`
+                ? "本机登录已失效"
                 : !a.enabled
                   ? "已关闭"
                   : `陈旧缓存 (${a.ageDays ?? "?"}天前)`;
@@ -957,8 +981,6 @@
     }
   }
 
-  // ---- Event Wiring ----------------------------------------------------------
-
   $("btn-refresh-all").addEventListener("click", refreshAllAccounts);
 
   $("btn-copy-md").addEventListener("click", async () => {
@@ -970,7 +992,7 @@
       $("btn-download-csv").href = `./api/export?format=csv${q}`;
       const copied = await copyText(md);
       if (copied) {
-        showToast("已复制 Markdown 到期表到剪贴板");
+        showToast("已复制每日到期 Markdown 到剪贴板");
       } else {
         $("modal-export").hidden = false;
       }
@@ -1049,8 +1071,7 @@
   });
 
   $("chk-hide-lapsed").addEventListener("change", (ev) => {
-    const on = ev.target.checked;
-    savePrefsPatch({ hideLapsed: on, hideDisabled: on }, true);
+    savePrefsPatch({ hideLapsed: ev.target.checked }, true);
   });
 
   $("btn-save-stale").addEventListener("click", () => {
@@ -1102,7 +1123,6 @@
     loadSnapshot({ forceRemotes: true });
   });
 
-  // Delegated clicks inside main content, footer, and modals
   document.addEventListener("click", (ev) => {
     const expBtn = ev.target.closest("[data-expand]");
     if (expBtn) {
@@ -1178,7 +1198,6 @@
     }
   });
 
-  // Initial load + gentle 60s local-file re-read (reads local disk JSON only, zero upstream traffic)
   loadSnapshot();
   setInterval(() => {
     if (!document.hidden && !state.refreshingAll && state.refreshingKeys.size === 0) {
