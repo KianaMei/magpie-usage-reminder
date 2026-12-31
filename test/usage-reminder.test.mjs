@@ -414,11 +414,15 @@ test("HTTP server: zero secret leakage, single-flight refresh, prefs isolation, 
     assert.ok(!diskCache.includes(secretAccess));
     assert.ok(!diskCache.includes(secretRefresh));
 
-    // 5. Verify static HTML/JS/CSS served with CORS and no X-Frame-Options
+    // 5. Verify static HTML/JS/CSS served with CORS, no-store, version cache-buster, and no X-Frame-Options
     const htmlRes = await fetch(`${base}/`);
     assert.equal(htmlRes.status, 200);
     assert.equal(htmlRes.headers.get("x-frame-options"), null);
     assert.equal(htmlRes.headers.get("access-control-allow-origin"), "*");
+    assert.equal(htmlRes.headers.get("cache-control"), "no-store");
+    const htmlBody = await htmlRes.text();
+    assert.match(htmlBody, /data-ui-version="\d+\.\d+\.\d+"/);
+    assert.match(htmlBody, /app\.js\?v=\d+\.\d+\.\d+/);
   } finally {
     await srv.close();
     await new Promise((r) => remoteSrv.close(r));

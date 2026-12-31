@@ -2,6 +2,7 @@
   const DAY_MS = 86400_000;
   const HOUR_MS = 3600_000;
   const BEIJING_MS = 8 * HOUR_MS;
+  const UI_VERSION = document.documentElement.dataset.uiVersion || "";
 
   // Apply theme tokens forwarded by Magpie boot page
   function applyThemeFromQuery() {
@@ -195,6 +196,10 @@
   async function loadSnapshot({ forceRemotes = false } = {}) {
     try {
       const data = await apiGet(`./api/snapshot${forceRemotes ? "?forceRemotes=1" : ""}`);
+      if (UI_VERSION && data?.version && data.version !== UI_VERSION) {
+        location.reload();
+        return;
+      }
       state.snapshot = data;
       if (data.prefs) {
         state.prefs = data.prefs;
@@ -369,9 +374,10 @@
     const snap = state.snapshot;
     if (!snap) return;
 
+    const verText = snap.version ? ` · v${snap.version}` : "";
     const nodeText = snap.node?.magpieVersion
-      ? `${snap.node.name} · Magpie ${snap.node.magpieVersion}`
-      : snap.node?.name || "本机";
+      ? `${snap.node.name} · Magpie ${snap.node.magpieVersion}${verText}`
+      : `${snap.node?.name || "本机"}${verText}`;
     $("node-badge").textContent = nodeText;
     $("updated-at").textContent = `更新于 ${fmtTimeUtc8(snap.generatedAt).slice(11)}`;
 
