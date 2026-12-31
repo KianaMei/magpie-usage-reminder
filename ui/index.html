@@ -14,58 +14,23 @@
         <div class="brand-title-row">
           <h1 id="page-title">积分与到期总览</h1>
           <span class="chip chip-node" id="node-badge">本机</span>
-          <span class="chip chip-muted" id="updated-at">加载中...</span>
+          <span class="chip chip-live" id="updated-at"><span class="live-dot" id="live-dot"></span><span id="updated-text">正在拉取最新数据...</span></span>
         </div>
-        <p class="brand-sub" id="page-sub">统一查看全账号分批积分到期、周期限额与钱包余额；单号强刷零宿主重启，不影响在跑 AI 请求。</p>
+        <p class="brand-sub" id="page-sub">页面打开期间实时自动同步上游余额与到期批次；仅渲染已启用的观测供应商，零宿主重启。</p>
       </div>
       <div class="topbar-actions">
         <button type="button" class="btn btn-primary" id="btn-refresh-all">
           <span class="spin-dot" hidden></span>
-          <span class="btn-text">全量刷新明细</span>
+          <span class="btn-text">立即刷新</span>
         </button>
+        <button type="button" class="btn" id="btn-providers-mgr">观测供应商 <span class="badge-inline" id="observed-count">0</span></button>
         <button type="button" class="btn" id="btn-copy-md">复制 Markdown</button>
         <button type="button" class="btn" id="btn-remotes">多机汇总 <span class="badge-inline" id="remote-count" hidden>0</span></button>
         <button type="button" class="btn" id="btn-hidden-mgr">过滤与隐藏 <span class="badge-inline" id="hidden-count">0</span></button>
       </div>
     </header>
 
-    <section class="buckets" id="buckets-row" aria-label="到期时间桶">
-      <button type="button" class="bucket-card" data-bucket="h24">
-        <div class="bucket-head">
-          <span class="bucket-label">24 小时内到期</span>
-          <span class="bucket-tag tag-danger" id="b-h24-acc">0 个号</span>
-        </div>
-        <div class="bucket-main num" id="b-h24-perm">0</div>
-        <div class="bucket-sub" id="b-h24-sub">永久过期 · 周期重置 0</div>
-      </button>
-
-      <button type="button" class="bucket-card" data-bucket="d3">
-        <div class="bucket-head">
-          <span class="bucket-label">3 天内到期</span>
-          <span class="bucket-tag tag-warn" id="b-d3-acc">0 个号</span>
-        </div>
-        <div class="bucket-main num" id="b-d3-perm">0</div>
-        <div class="bucket-sub" id="b-d3-sub">永久过期 · 周期重置 0</div>
-      </button>
-
-      <button type="button" class="bucket-card" data-bucket="d7">
-        <div class="bucket-head">
-          <span class="bucket-label">7 天内到期</span>
-          <span class="bucket-tag" id="b-d7-acc">0 个号</span>
-        </div>
-        <div class="bucket-main num" id="b-d7-perm">0</div>
-        <div class="bucket-sub" id="b-d7-sub">永久过期 · 周期重置 0</div>
-      </button>
-
-      <button type="button" class="bucket-card" data-bucket="d30">
-        <div class="bucket-head">
-          <span class="bucket-label">30 天内到期</span>
-          <span class="bucket-tag" id="b-d30-acc">0 个号</span>
-        </div>
-        <div class="bucket-main num" id="b-d30-perm">0</div>
-        <div class="bucket-sub" id="b-d30-sub">永久过期 · 周期重置 0</div>
-      </button>
-    </section>
+    <section class="provider-cards" id="provider-cards-row" aria-label="已启用的观测供应商"></section>
 
     <section class="controls">
       <nav class="tabs" id="tabs" role="tablist">
@@ -78,7 +43,7 @@
       <div class="toolbar">
         <input type="search" id="search-input" class="input" placeholder="搜索账号、供应商或机器...">
         <select id="provider-filter" class="select" aria-label="按供应商筛选">
-          <option value="">全部供应商</option>
+          <option value="">全部已启用供应商</option>
         </select>
         <select id="sort-select" class="select" aria-label="排序方式">
           <option value="soonest">最近到期优先</option>
@@ -98,17 +63,33 @@
           <input type="checkbox" id="chk-hide-lapsed">
           <span>隐藏本机失效号</span>
         </label>
-        <button type="button" class="btn btn-sm" id="btn-clear-bucket" hidden>清除时间筛选</button>
+        <button type="button" class="btn btn-sm" id="btn-clear-provider" hidden>查看全部供应商</button>
       </div>
     </section>
 
     <section id="remote-banner" class="remote-banner" hidden></section>
 
     <main class="content" id="main-content">
-      <div class="empty-state">正在读取本地 Magpie 额度数据...</div>
+      <div class="empty-state">正在同步最新上游额度数据...</div>
     </main>
 
     <footer class="filtered-footer" id="filtered-footer" hidden></footer>
+  </div>
+
+  <!-- Modal: Observed Providers Toggle List -->
+  <div class="modal-backdrop" id="modal-providers" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h2>观测供应商列表</h2>
+        <button type="button" class="btn btn-sm" data-close-modal="modal-providers">关闭</button>
+      </div>
+      <div class="modal-body">
+        <p class="hint">
+          启用后的供应商会渲染在页面顶部卡片和列表中；关闭后顶部不会渲染该方块，也不会触发其后台刷新。新接入的积分供应商会自动出现在这里。
+        </p>
+        <div id="observed-providers-list" class="remote-list"></div>
+      </div>
+    </div>
   </div>
 
   <!-- Modal: Hidden & Filter Management -->
@@ -120,7 +101,7 @@
       </div>
       <div class="modal-body">
         <div class="form-row">
-          <label for="input-stale-days">僵尸缓存判定天数（超过该天数未刷新即视为陈旧，0 为不过滤）</label>
+          <label for="input-stale-days">陈旧缓存判定天数（仅作用于非积分型供应商，0 为不过滤）</label>
           <div class="inline-group">
             <input type="number" id="input-stale-days" class="input input-num" min="0" max="365" value="7">
             <button type="button" class="btn btn-primary btn-sm" id="btn-save-stale">保存天数</button>
@@ -128,13 +109,8 @@
         </div>
         <div class="section-label">已隐藏的单账号</div>
         <div id="hidden-accounts-list" class="tag-list"></div>
-        <div class="section-label">已隐藏的供应商</div>
+        <div class="section-label">已停用观测的供应商</div>
         <div id="hidden-providers-list" class="tag-list"></div>
-        <div class="section-label">一键隐藏整个供应商</div>
-        <div class="inline-group">
-          <select id="select-hide-provider" class="select"></select>
-          <button type="button" class="btn btn-sm" id="btn-add-hide-provider">隐藏该供应商</button>
-        </div>
       </div>
     </div>
   </div>
@@ -177,7 +153,7 @@
   <div class="modal-backdrop" id="modal-export" hidden>
     <div class="modal">
       <div class="modal-head">
-        <h2>导出到期清单（Markdown）</h2>
+        <h2>导出每日到期清单（Markdown）</h2>
         <button type="button" class="btn btn-sm" data-close-modal="modal-export">关闭</button>
       </div>
       <div class="modal-body">

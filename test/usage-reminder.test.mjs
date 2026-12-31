@@ -15,6 +15,7 @@ import {
   buildLocalSnapshot,
   formatExportCsv,
   formatExportMarkdown,
+  LIVE_DETAIL_TTL_MS,
   reconcileDetailWithQuotas,
 } from "../lib/aggregator.mjs";
 import { DEFAULT_PREFS, normalizePrefs } from "../lib/prefs.mjs";
@@ -720,6 +721,296 @@ test("server automatically syncs changed account when quotas.json updates and re
     await fetch(`${base}/api/snapshot`);
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(upstreamCalls, 2, "cooldown must prevent spamming upstream");
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("observedProviders includes only present credit providers, excludes lapsed/disabled balances from card totals, and respects hiddenProviders", () => {
+  const snap = buildLocalSnapshot({
+    state: {
+      host: "box",
+      version: "0.1.8118",
+      quotas: {
+        "workbuddy-ai/active@example.com": {
+          at: new Date(NOW).toISOString(),
+          quota: {
+            provider: "workbuddy-ai",
+            name: "WorkBuddy AI",
+            user: "active@example.com",
+            windows: [{ name: "Total credits", amount: 50, limit: 250, unit: "credits", resetsAt: "2027-01-31T15:59:59Z" }],
+            readAt: new Date(NOW).toISOString(),
+          },
+        },
+        "workbuddy-ai/disabled@example.com": {
+          at: new Date(NOW).toISOString(),
+          quota: {
+            provider: "workbuddy-ai",
+            name: "WorkBuddy AI",
+            user: "disabled@example.com",
+            windows: [{ name: "Total credits", amount: 0, limit: 500, unit: "credits", resetsAt: "2027-01-31T15:59:59Z" }],
+            readAt: new Date(NOW).toISOString(),
+          },
+        },
+        "raccoon/r1": {
+          at: new Date(NOW).toISOString(),
+          quota: {
+            provider: "raccoon",
+            name: "商汤小浣熊",
+            user: "r1",
+            windows: [{ name: "积分", amount: 0, limit: 8000, unit: "credits" }],
+            readAt: new Date(NOW).toISOString(),
+          },
+        },
+      },
+      logins: [
+        { id: "l1", agent: "plugin:workbuddy-ai", user: "active@example.com", on: true, home: "workbuddy-ai" },
+        { id: "l2", agent: "plugin:workbuddy-ai", user: "disabled@example.com", on: false, home: "workbuddy-ai-2" },
+        { id: "l3", agent: "plugin:raccoon", user: "r1", on: true, home: "raccoon" },
+        { id: "l4", agent: "plugin:doubao", user: "lapsed-user", on: true, home: "doubao", lapsed: "expired" },
+      ],
+      providers: [],
+      pluginProviders: [{ id: "doubao", name: "豆荚" }],
+      creditsDaily: {},
+      wbPlusSnapshot: null,
+    },
+    prefs: { ...DEFAULT_PREFS, hiddenProviders: ["raccoon"] },
+    now: NOW,
+  });
+
+  const byId = Object.fromEntries(snap.observedProviders.map((p) => [p.id, p]));
+  assert.ok(byId["workbuddy-ai"], "present workbuddy-ai must be listed");
+  assert.ok(byId["raccoon"], "present raccoon must be listed in observed list");
+  assert.ok(byId["doubao"], "lapsed doubao stays listed for cross-Magpie visibility");
+  assert.equal(byId["workbuddy"], undefined, "absent workbuddy CN must NOT appear in observedProviders");
+
+  assert.equal(byId["workbuddy-ai"].enabled, true);
+  assert.equal(byId["workbuddy-ai"].hasActiveAccount, true);
+  assert.equal(byId["workbuddy-ai"].totalRemain, 200, "disabled account's 500 must NOT pollute active card total");
+
+  assert.equal(byId["raccoon"].enabled, false, "hidden provider must report enabled=false");
+  assert.equal(byId["doubao"].hasActiveAccount, false, "all-lapsed provider must not be treated as active card");
+  assert.equal(byId["doubao"].totalRemain, null);
+});
+
+test("GET /api/snapshot?live=1 awaits fresh upstream balance on 20s TTL expiry and skips disabled providers", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-ur-live-"));
+  let clock = Date.parse("2027-01-01T00:00:00Z");
+
+  fs.writeFileSync(
+    path.join(tmpDir, "quotas.json"),
+    JSON.stringify({
+      "workbuddy-ai/u1": {
+        at: new Date(clock).toISOString(),
+        quota: {
+          provider: "workbuddy-ai",
+          name: "WorkBuddy AI",
+          user: "u1",
+          windows: [{ name: "Total credits", amount: 0, limit: 400, unit: "credits", resetsAt: "2027-01-31T15:59:59Z" }],
+          readAt: new Date(clock).toISOString(),
+        },
+      },
+    })
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "logins.json"),
+    JSON.stringify([{ id: "1", agent: "plugin:workbuddy-ai", user: "u1", on: true, home: "workbuddy-ai" }])
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "plugin-auth.json"),
+    JSON.stringify({ "workbuddy-ai": { type: "oauth", access: "tok", uid: "uid1" } })
+  );
+
+  let upstreamCalls = 0;
+  let liveRemain = 400;
+  const mockFetch = async () => {
+    upstreamCalls++;
+    await new Promise((r) => setTimeout(r, 25));
+    return new Response(
+      JSON.stringify({
+        code: 0,
+        data: {
+          Accounts: [
+            {
+              PackageCode: "TCACA_code_035_ArVxJcGDsm",
+              PackageName: "Free Plan Subscription",
+              CapacityType: 4,
+              CapacityUnit: "credits",
+              CycleCapacitySizePrecise: "400",
+              CycleCapacityRemainPrecise: String(liveRemain),
+              CycleEndTime: "2027-01-31 23:59:59",
+              DeductionEndTime: Date.parse("2027-01-31T15:59:59Z"),
+            },
+          ],
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+  };
+
+  const srv = await startServer({
+    port: 0,
+    magpieDir: tmpDir,
+    fetchImpl: mockFetch,
+    nowFn: () => clock,
+    autoSyncCooldownMs: 5_000,
+    enableWatch: false,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    // 1. Cold start ?live=1 immediately awaits upstream and returns live-adapter balance
+    const s1 = await (await fetch(`${base}/api/snapshot?live=1`)).json();
+    assert.equal(upstreamCalls, 1);
+    const a1 = s1.accounts.find((a) => a.key === "workbuddy-ai/u1");
+    assert.equal(a1.detailSource, "live-adapter");
+    assert.equal(a1.summary.remain, 400);
+
+    // 2. Without touching quotas.json, credits drop upstream and 25s pass (> LIVE_DETAIL_TTL_MS)
+    clock += LIVE_DETAIL_TTL_MS + 5_000;
+    liveRemain = 120;
+    const s2 = await (await fetch(`${base}/api/snapshot?live=1`)).json();
+    assert.equal(upstreamCalls, 2);
+    const a2 = s2.accounts.find((a) => a.key === "workbuddy-ai/u1");
+    assert.equal(a2.summary.remain, 120, "live=1 must immediately return updated upstream balance");
+    assert.equal(s2.observedProviders[0].totalRemain, 120);
+
+    // 3. Disable workbuddy-ai via POST /api/prefs -> preserves version & stops upstream polling
+    const prefRes = await (
+      await fetch(`${base}/api/prefs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ hiddenProviders: ["workbuddy-ai"] }),
+      })
+    ).json();
+    assert.ok(prefRes.snapshot.version, "POST /api/prefs snapshot must include version");
+    assert.equal(prefRes.snapshot.observedProviders[0].enabled, false);
+
+    clock += LIVE_DETAIL_TTL_MS + 10_000;
+    liveRemain = 50;
+    await fetch(`${base}/api/snapshot?live=1`);
+    assert.equal(upstreamCalls, 2, "disabled provider must NOT be auto-refreshed");
+
+    // 4. Verify v0.4.0 HTML uses dynamic provider cards instead of static 24h/3d/7d/30d buckets
+    const html = await (await fetch(`${base}/`)).text();
+    assert.ok(html.includes('id="provider-cards-row"'));
+    assert.ok(html.includes('id="btn-providers-mgr"'));
+    assert.ok(!html.includes('id="buckets-row"'));
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("SSE active-viewer sync loop auto-refreshes expired accounts while open and stops after disconnect", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-ur-sse-"));
+  let clock = Date.parse("2027-01-01T00:00:00Z");
+
+  fs.writeFileSync(
+    path.join(tmpDir, "quotas.json"),
+    JSON.stringify({
+      "workbuddy-ai/u1": {
+        at: new Date(clock).toISOString(),
+        quota: {
+          provider: "workbuddy-ai",
+          name: "WorkBuddy AI",
+          user: "u1",
+          windows: [{ name: "Total credits", amount: 0, limit: 200, unit: "credits", resetsAt: "2027-01-31T15:59:59Z" }],
+          readAt: new Date(clock).toISOString(),
+        },
+      },
+    })
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "logins.json"),
+    JSON.stringify([{ id: "1", agent: "plugin:workbuddy-ai", user: "u1", on: true, home: "workbuddy-ai" }])
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "plugin-auth.json"),
+    JSON.stringify({ "workbuddy-ai": { type: "oauth", access: "tok", uid: "uid1" } })
+  );
+
+  let upstreamCalls = 0;
+  let liveRemain = 200;
+  const mockFetch = async () => {
+    upstreamCalls++;
+    return new Response(
+      JSON.stringify({
+        code: 0,
+        data: {
+          Accounts: [
+            {
+              PackageCode: "TCACA_code_035_ArVxJcGDsm",
+              PackageName: "Free Plan Subscription",
+              CapacityType: 4,
+              CapacityUnit: "credits",
+              CycleCapacitySizePrecise: "200",
+              CycleCapacityRemainPrecise: String(liveRemain),
+              CycleEndTime: "2027-01-31 23:59:59",
+              DeductionEndTime: Date.parse("2027-01-31T15:59:59Z"),
+            },
+          ],
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+  };
+
+  const srv = await startServer({
+    port: 0,
+    magpieDir: tmpDir,
+    fetchImpl: mockFetch,
+    nowFn: () => clock,
+    autoSyncCooldownMs: 10,
+    activeSyncIntervalMs: 40,
+    enableWatch: false,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    await fetch(`${base}/api/snapshot?live=1`);
+    assert.equal(upstreamCalls, 1);
+
+    // Connect an SSE client (simulating open browser tab)
+    const ac = new AbortController();
+    const sseRes = await fetch(`${base}/api/events`, { signal: ac.signal });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+
+    // Read initial hello event
+    const firstChunk = await reader.read();
+    assert.ok(decoder.decode(firstChunk.value).includes("event: hello"));
+
+    // Expire TTL and lower upstream balance -> active loop must refresh & emit event: change
+    clock += LIVE_DETAIL_TTL_MS + 5_000;
+    liveRemain = 75;
+
+    let gotChange = false;
+    const deadline = Date.now() + 1500;
+    while (!gotChange && Date.now() < deadline) {
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise((r) => setTimeout(() => r({ done: true, value: null }), 500)),
+      ]);
+      if (chunk.value && decoder.decode(chunk.value).includes("event: change")) {
+        gotChange = true;
+      }
+    }
+    assert.equal(gotChange, true, "active SSE loop must emit change event after upstream refresh");
+    assert.equal(upstreamCalls, 2);
+
+    const snap = await (await fetch(`${base}/api/snapshot`)).json();
+    assert.equal(snap.accounts[0].summary.remain, 75);
+
+    // Disconnect SSE client -> active loop must stop and NOT fire further upstream calls
+    ac.abort();
+    await new Promise((r) => setTimeout(r, 80));
+    const callsAfterClose = upstreamCalls;
+    clock += LIVE_DETAIL_TTL_MS + 60_000;
+    liveRemain = 10;
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(upstreamCalls, callsAfterClose, "active sync loop must stop once SSE viewers disconnect");
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

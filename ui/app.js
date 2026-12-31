@@ -47,12 +47,12 @@
       remoteNodes: [],
     },
     activeTab: "credits",
-    activeBucket: null,
     search: "",
     providerFilter: "",
     expanded: new Set(),
     refreshingKeys: new Set(),
     refreshingAll: false,
+    sseConnected: false,
     showFilteredSection: false,
     toastTimer: null,
   };
@@ -148,6 +148,16 @@
     return `<span class="pill pill-reset">周期重置</span>`;
   }
 
+  function setSyncIndicator(mode, label) {
+    const dot = $("live-dot");
+    const txt = $("updated-text");
+    if (dot) {
+      dot.classList.toggle("syncing", mode === "syncing");
+      dot.classList.toggle("offline", mode === "offline");
+    }
+    if (txt && label) txt.textContent = label;
+  }
+
   function showToast(msg, { undo = null, duration = 3400 } = {}) {
     const el = $("toast");
     clearTimeout(state.toastTimer);
@@ -186,6 +196,10 @@
       const data = await apiPost("./api/prefs", patch);
       if (data.prefs) state.prefs = data.prefs;
       if (data.snapshot) state.snapshot = data.snapshot;
+      // Clear active provider filter if user just disabled that provider
+      if (state.providerFilter && (state.prefs.hiddenProviders || []).includes(state.providerFilter)) {
+        state.providerFilter = "";
+      }
       renderAll();
       if (!silent) showToast("设置已保存");
     } catch (err) {
@@ -193,9 +207,14 @@
     }
   }
 
-  async function loadSnapshot({ forceRemotes = false } = {}) {
+  async function loadSnapshot({ forceRemotes = false, live = false } = {}) {
+    if (live) setSyncIndicator("syncing", "正在拉取最新上游数据...");
     try {
-      const data = await apiGet(`./api/snapshot${forceRemotes ? "?forceRemotes=1" : ""}`);
+      const params = new URLSearchParams();
+      if (forceRemotes) params.set("forceRemotes", "1");
+      if (live) params.set("live", "1");
+      const qs = params.toString();
+      const data = await apiGet(`./api/snapshot${qs ? `?${qs}` : ""}`);
       if (UI_VERSION && data?.version && data.version !== UI_VERSION) {
         location.reload();
         return;
@@ -210,7 +229,10 @@
       }
       renderAll();
     } catch (err) {
-      $("main-content").innerHTML = `<div class="empty-state">读取本地服务失败：${esc(err.message)}</div>`;
+      setSyncIndicator("offline", "连接断开");
+      if (!state.snapshot) {
+        $("main-content").innerHTML = `<div class="empty-state">读取本地服务失败：${esc(err.message)}</div>`;
+      }
     }
   }
 
@@ -239,13 +261,14 @@
     if (state.refreshingAll) return;
     state.refreshingAll = true;
     syncRefreshAllBtn();
+    setSyncIndicator("syncing", "正在全量拉取最新数据...");
     try {
       const data = await apiPost("./api/refresh", { all: true, includeRemotes: true });
       if (data.snapshot) state.snapshot = data.snapshot;
       const msg = data.failed
         ? `刷新完成：成功 ${data.refreshed} 个，失败 ${data.failed} 个`
-        : `刷新完成：已更新 ${data.refreshed} 个账号明细`;
-      showToast(msg, { duration: 4200 });
+        : `刷新完成：已更新 ${data.refreshed} 个账号最新余额`;
+      showToast(msg, { duration: 3600 });
     } catch (err) {
       showToast(`全量刷新失败：${err.message}`);
     } finally {
@@ -259,15 +282,7 @@
     const btn = $("btn-refresh-all");
     btn.disabled = state.refreshingAll;
     btn.querySelector(".spin-dot").hidden = !state.refreshingAll;
-    btn.querySelector(".btn-text").textContent = state.refreshingAll ? "正在刷新..." : "全量刷新明细";
-  }
-
-  function bucketLimitMs(bucket) {
-    if (bucket === "h24") return DAY_MS;
-    if (bucket === "d3") return 3 * DAY_MS;
-    if (bucket === "d7") return 7 * DAY_MS;
-    if (bucket === "d30") return 30 * DAY_MS;
-    return null;
+    btn.querySelector(".btn-text").textContent = state.refreshingAll ? "刷新中..." : "立即刷新";
   }
 
   function getSoonestForAccount(acc) {
@@ -286,8 +301,6 @@
     if (!snap) return { visible: [], filteredOut: [] };
 
     const q = state.search.trim().toLowerCase();
-    const bucketMax = bucketLimitMs(state.activeBucket);
-    const now = Date.now();
     const visible = [];
     const filteredOut = [];
 
@@ -316,13 +329,6 @@
         if (!hasPerm) continue;
       }
 
-      if (bucketMax !== null) {
-        const s = getSoonestForAccount(acc);
-        if (!s?.at) continue;
-        const delta = Date.parse(s.at) - now;
-        if (!(delta > 0 && delta <= bucketMax)) continue;
-      }
-
       visible.push(acc);
     }
 
@@ -339,7 +345,6 @@
         const sb = getSoonestForAccount(b);
         return (sb?.amount ?? -1) - (sa?.amount ?? -1);
       }
-      // soonest: accounts with upcoming expiry first, then accounts awaiting sync/login
       const ta = getSoonestForAccount(a)?.at ? Date.parse(getSoonestForAccount(a).at) : Infinity;
       const tb = getSoonestForAccount(b)?.at ? Date.parse(getSoonestForAccount(b).at) : Infinity;
       if (ta !== tb) return ta - tb;
@@ -353,15 +358,9 @@
     const snap = state.snapshot;
     if (!snap) return [];
     const q = state.search.trim().toLowerCase();
-    const bucketMax = bucketLimitMs(state.activeBucket);
-    const now = Date.now();
     return (snap.expiringEvents || []).filter((e) => {
       if (state.prefs.permanentOnly && !(e.expire > 0)) return false;
       if (state.providerFilter && e.provider !== state.providerFilter) return false;
-      if (bucketMax !== null) {
-        const delta = Date.parse(e.expiresAt) - now;
-        if (!(delta > 0 && delta <= bucketMax)) return false;
-      }
       if (q) {
         const hay = `${e.provider} ${e.providerName} ${e.user} ${e.nodeName} ${e.date}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -370,7 +369,76 @@
     });
   }
 
-  function renderHeaderAndBuckets() {
+  function renderProviderCards() {
+    const row = $("provider-cards-row");
+    const snap = state.snapshot;
+    const allObserved = Array.isArray(snap?.observedProviders) ? snap.observedProviders : [];
+    // Only render top cards for providers that are BOTH enabled in our observed list AND active in Magpie
+    const enabledList = allObserved.filter((p) => p.enabled && p.hasActiveAccount);
+
+    $("observed-count").textContent = `${enabledList.length}/${allObserved.length}`;
+
+    if (!enabledList.length) {
+      row.innerHTML = "";
+      return;
+    }
+
+    const now = Date.now();
+    row.innerHTML = enabledList
+      .map((p) => {
+        const soon = state.prefs.permanentOnly ? p.soonestPermanent : p.soonest;
+        const delta = soon?.at ? Date.parse(soon.at) - now : Infinity;
+        const isUrgent = soon && soon.kind !== "reset" && delta > 0 && delta <= DAY_MS;
+        const isWarn = !isUrgent && soon && soon.kind !== "reset" && delta > 0 && delta <= 3 * DAY_MS;
+        const active = state.providerFilter === p.id;
+
+        let badge = "";
+        if (isUrgent) {
+          badge = `<span class="bucket-tag tag-danger">24h 内到期</span>`;
+        } else if (isWarn) {
+          badge = `<span class="bucket-tag tag-warn">3 天内到期</span>`;
+        } else if (p.canRefresh) {
+          badge = `<span class="bucket-tag tag-ok">实时同步</span>`;
+        } else {
+          badge = `<span class="bucket-tag">已启用</span>`;
+        }
+
+        const mainNum = p.totalRemain !== null ? fmtNum(p.totalRemain) : "-";
+        let subLine = "";
+        if (soon) {
+          const action = soon.kind === "reset" ? "重置" : "到期";
+          subLine = `${fmtDayLabel(soon.date)} ${action} ${fmtNum(soon.amount)}`;
+        } else if (p.permanentRemain > 0) {
+          subLine = `长期有效 ${fmtNum(p.permanentRemain)}`;
+        } else if (p.totalRemain !== null) {
+          subLine = "暂无近期到期积分";
+        } else {
+          subLine = "等待 Magpie 同步额度";
+        }
+
+        const cls = [
+          "provider-card",
+          active ? "active" : "",
+          isUrgent ? "urgent" : isWarn ? "warn" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        return `
+          <button type="button" class="${cls}" data-provider-card="${esc(p.id)}" title="点击仅看 ${esc(p.name)}">
+            <div class="pcard-head">
+              <span class="pcard-name">${esc(p.name)}</span>
+              ${badge}
+            </div>
+            <div class="pcard-main num">${mainNum}</div>
+            <div class="pcard-sub">${esc(subLine)}</div>
+          </button>
+        `;
+      })
+      .join("");
+  }
+
+  function renderHeaderAndControls() {
     const snap = state.snapshot;
     if (!snap) return;
 
@@ -379,7 +447,12 @@
       ? `${snap.node.name} · Magpie ${snap.node.magpieVersion}${verText}`
       : `${snap.node?.name || "本机"}${verText}`;
     $("node-badge").textContent = nodeText;
-    $("updated-at").textContent = `更新于 ${fmtTimeUtc8(snap.generatedAt).slice(11)}`;
+
+    const anySyncing = state.refreshingAll || (snap.accounts || []).some((a) => a.reconciled);
+    setSyncIndicator(
+      anySyncing ? "syncing" : state.sseConnected ? "live" : "offline",
+      `${anySyncing ? "正在同步" : "最新同步"} · ${fmtTimeUtc8(snap.generatedAt).slice(11)}`
+    );
 
     const hiddenTotal = (state.prefs.hiddenAccounts?.length || 0) + (state.prefs.hiddenProviders?.length || 0);
     $("hidden-count").textContent = String(hiddenTotal);
@@ -389,17 +462,9 @@
     rc.textContent = String(enabledRemotes.length);
     rc.hidden = enabledRemotes.length === 0;
 
-    for (const key of ["h24", "d3", "d7", "d30"]) {
-      const b = snap.buckets?.[key] || { permanent: 0, reset: 0, accountCount: 0 };
-      const card = document.querySelector(`.bucket-card[data-bucket="${key}"]`);
-      card.classList.toggle("active", state.activeBucket === key);
-      card.classList.toggle("urgent", key === "h24" && b.permanent > 0);
-      $(`b-${key}-perm`).textContent = fmtNum(b.permanent);
-      $(`b-${key}-acc`).textContent = `${b.accountCount} 个号`;
-      $(`b-${key}-sub`).textContent = `永久过期 · 周期重置 ${fmtNum(b.reset)}`;
-    }
+    renderProviderCards();
 
-    $("btn-clear-bucket").hidden = !state.activeBucket;
+    $("btn-clear-provider").hidden = !state.providerFilter;
 
     $("chk-permanent-only").checked = Boolean(state.prefs.permanentOnly);
     $("chk-hide-stale").checked = Boolean(state.prefs.hideStale);
@@ -417,11 +482,12 @@
 
     const provMap = new Map();
     for (const acc of snap.accounts || []) {
+      if (acc.hidden) continue;
       if (!provMap.has(acc.provider)) provMap.set(acc.provider, acc.providerName);
     }
     const sel = $("provider-filter");
     const prev = state.providerFilter;
-    const opts = ['<option value="">全部供应商</option>'];
+    const opts = ['<option value="">全部已启用供应商</option>'];
     for (const [id, name] of [...provMap.entries()].sort((a, b) => a[1].localeCompare(b[1], "zh"))) {
       opts.push(`<option value="${esc(id)}"${id === prev ? " selected" : ""}>${esc(name)}</option>`);
     }
@@ -452,7 +518,7 @@
 
     if (!visible.length) {
       return {
-        html: `<div class="empty-state">当前筛选条件下没有积分账号。<br>可尝试取消“只看永久过期”或清除时间桶筛选。</div>`,
+        html: `<div class="empty-state">当前筛选条件下没有积分账号。<br>可在顶部「观测供应商」中启用需要观测的平台，或取消当前筛选。</div>`,
         filteredOut,
       };
     }
@@ -474,9 +540,9 @@
 
       const sourceTag =
         acc.detailSource === "quotas-reconciled"
-          ? `<span class="pill pill-warn" title="已按 Magpie 最新 quotas.json 实时扣减，后台正在自动拉取精确明细">实时校准中</span>`
+          ? `<span class="pill pill-warn" title="已按最新 quotas.json 扣减，后台正在自动拉取精确明细">同步中</span>`
           : acc.detailSource === "live-adapter"
-            ? `<span class="pill pill-perm">实时明细</span>`
+            ? `<span class="pill pill-perm">实时</span>`
             : acc.detailSource === "wbplus-cache"
               ? `<span class="pill pill-reset">Plus明细</span>`
               : "";
@@ -566,7 +632,7 @@
         : `<tr><td colspan="4" style="color:var(--muted);text-align:center;">${
             acc.lapsed
               ? "本机登录已退出；在其他已登录该账号的 Magpie 中安装或接入多机汇总后将自动显示每日到期明细。"
-              : "暂无按日到期积分（点击右侧“刷新”可拉取最新上游明细）"
+              : "暂无按日到期积分"
           }</td></tr>`;
 
       const footLeft =
@@ -591,7 +657,7 @@
               </table>
               <div class="lots-foot">
                 <span>${esc(footLeft)}</span>
-                <span>更新于 ${fmtAge(acc.detailAt || acc.readAt)}</span>
+                <span>更新于 ${fmtAge(acc.detailAt || acc.readAt)}（${esc(fmtTimeUtc8(acc.detailAt || acc.readAt).slice(11))}）</span>
               </div>
             </div>
           </td>
@@ -659,9 +725,6 @@
       })
       .join("");
 
-    const totalPerm = events.reduce((s, e) => s + (e.expire || 0), 0);
-    const totalReset = state.prefs.permanentOnly ? 0 : events.reduce((s, e) => s + (e.reset || 0), 0);
-
     const html = `
       <div class="card">
         <div class="table-wrap">
@@ -679,7 +742,7 @@
         </div>
         <div class="lots-foot">
           <span>共 ${events.length} 条每日到期记录</span>
-          <span class="num">永久过期合计：${fmtNum(totalPerm)}${totalReset > 0 ? ` · 周期重置合计：${fmtNum(totalReset)}` : ""}</span>
+          <span>按日期先后排列</span>
         </div>
       </div>
     `;
@@ -856,17 +919,17 @@
       const nStale = filtered.filter((a) => !a.hidden && !a.lapsed && a.enabled && a.isStale).length;
       foot.hidden = false;
       foot.innerHTML = `
-        <span>已折叠 <strong>${filtered.length}</strong> 条非活跃条目（手动隐藏 ${nHidden} · 失效/停用 ${nLapsed} · 超 ${state.prefs.staleDays} 天陈旧缓存 ${nStale}）</span>
+        <span>已折叠 <strong>${filtered.length}</strong> 条非活跃条目（手动隐藏/停用供应商 ${nHidden} · 失效/停用 ${nLapsed} · 超 ${state.prefs.staleDays} 天陈旧缓存 ${nStale}）</span>
         <div class="inline-group">
           <button type="button" class="btn btn-sm" id="btn-toggle-filtered">${state.showFilteredSection ? "收起" : "展开查看"}</button>
-          <button type="button" class="btn btn-sm" id="btn-open-hidden-from-foot">管理隐藏名单</button>
+          <button type="button" class="btn btn-sm" id="btn-open-providers-from-foot">观测供应商开关</button>
         </div>
       `;
       if (state.showFilteredSection) {
         const listHtml = filtered
           .map((a) => {
             const reason = a.hidden
-              ? "已手动隐藏"
+              ? "已手动隐藏 / 停用观测"
               : a.lapsed
                 ? "本机登录已失效"
                 : !a.enabled
@@ -879,7 +942,7 @@
                 <td class="num">${esc(a.summary?.balanceText || (a.summary?.remain !== null ? fmtNum(a.summary.remain) : "-"))}</td>
                 <td style="color:var(--muted)">${fmtAge(a.readAt)}</td>
                 <td class="r">${
-                  a.hidden
+                  (state.prefs.hiddenAccounts || []).includes(a.key)
                     ? `<button type="button" class="btn btn-sm" data-unhide-id="${esc(a.key)}">恢复</button>`
                     : ""
                 }</td>
@@ -898,6 +961,36 @@
     } else {
       foot.hidden = true;
     }
+  }
+
+  function renderProvidersModal() {
+    const list = $("observed-providers-list");
+    const observed = state.snapshot?.observedProviders || [];
+    if (!observed.length) {
+      list.innerHTML = `<span class="hint">当前 Magpie 中未检测到可观测的积分供应商。</span>`;
+      return;
+    }
+    list.innerHTML = observed
+      .map((p) => {
+        const sub = !p.hasActiveAccount
+          ? "本机未激活（已退出或停用，顶部不渲染；其他 Magpie 若已登录将自动出现）"
+          : p.totalRemain !== null
+            ? `当前总剩余 ${fmtNum(p.totalRemain)}${p.soonest ? ` · 最近到期 ${fmtDayLabel(p.soonest.date)} (${fmtNum(p.soonest.amount)})` : ""}`
+            : "等待同步额度";
+        const btnLabel = !p.enabled ? "已停用" : p.hasActiveAccount ? "已启用" : "待激活";
+        return `
+          <div class="remote-item">
+            <div class="remote-item-info">
+              <strong>${esc(p.name)} <span style="color:var(--muted);font-weight:400;font-size:11px">(${esc(p.id)})</span></strong>
+              <span class="remote-item-url">${esc(sub)}</span>
+            </div>
+            <button type="button" class="btn btn-sm ${p.enabled && p.hasActiveAccount ? "btn-primary" : ""}" data-toggle-observed="${esc(p.id)}">
+              ${btnLabel}
+            </button>
+          </div>
+        `;
+      })
+      .join("");
   }
 
   function renderHiddenModal() {
@@ -921,17 +1014,7 @@
             (p) => `<span class="tag-removable">${esc(p)} <button type="button" data-unhide-prov="${esc(p)}">恢复</button></span>`
           )
           .join("")
-      : `<span class="hint">暂无隐藏供应商</span>`;
-
-    const sel = $("select-hide-provider");
-    const provs = new Map();
-    for (const acc of state.snapshot?.accounts || []) {
-      if (!hp.includes(acc.provider)) provs.set(acc.provider, acc.providerName);
-    }
-    sel.innerHTML = [...provs.entries()]
-      .sort((a, b) => a[1].localeCompare(b[1], "zh"))
-      .map(([id, name]) => `<option value="${esc(id)}">${esc(name)} (${esc(id)})</option>`)
-      .join("");
+      : `<span class="hint">暂无停用供应商</span>`;
   }
 
   function renderRemotesModal() {
@@ -961,8 +1044,9 @@
   }
 
   function renderAll() {
-    renderHeaderAndBuckets();
+    renderHeaderAndControls();
     renderMain();
+    if (!$("modal-providers").hidden) renderProvidersModal();
     if (!$("modal-hidden").hidden) renderHiddenModal();
     if (!$("modal-remotes").hidden) renderRemotesModal();
   }
@@ -990,6 +1074,11 @@
   }
 
   $("btn-refresh-all").addEventListener("click", refreshAllAccounts);
+
+  $("btn-providers-mgr").addEventListener("click", () => {
+    renderProvidersModal();
+    $("modal-providers").hidden = false;
+  });
 
   $("btn-copy-md").addEventListener("click", async () => {
     try {
@@ -1036,16 +1125,8 @@
     });
   });
 
-  document.querySelectorAll(".bucket-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      const b = card.dataset.bucket;
-      state.activeBucket = state.activeBucket === b ? null : b;
-      renderAll();
-    });
-  });
-
-  $("btn-clear-bucket").addEventListener("click", () => {
-    state.activeBucket = null;
+  $("btn-clear-provider").addEventListener("click", () => {
+    state.providerFilter = "";
     renderAll();
   });
 
@@ -1087,13 +1168,6 @@
     savePrefsPatch({ staleDays: days });
   });
 
-  $("btn-add-hide-provider").addEventListener("click", () => {
-    const prov = $("select-hide-provider").value;
-    if (!prov) return;
-    const next = [...new Set([...(state.prefs.hiddenProviders || []), prov])];
-    savePrefsPatch({ hiddenProviders: next });
-  });
-
   $("btn-copy-local-url").addEventListener("click", async () => {
     const ok = await copyText($("local-snapshot-url").value);
     showToast(ok ? "已复制本机快照地址" : "复制失败，请手动复制");
@@ -1132,6 +1206,27 @@
   });
 
   document.addEventListener("click", (ev) => {
+    const provCard = ev.target.closest("[data-provider-card]");
+    if (provCard) {
+      const pid = provCard.dataset.providerCard;
+      state.providerFilter = state.providerFilter === pid ? "" : pid;
+      if (state.providerFilter && state.activeTab !== "credits" && state.activeTab !== "timeline") {
+        state.activeTab = "credits";
+      }
+      renderAll();
+      return;
+    }
+
+    const togObs = ev.target.closest("[data-toggle-observed]");
+    if (togObs) {
+      const pid = togObs.dataset.toggleObserved;
+      const cur = new Set(state.prefs.hiddenProviders || []);
+      if (cur.has(pid)) cur.delete(pid);
+      else cur.add(pid);
+      savePrefsPatch({ hiddenProviders: [...cur] }, true);
+      return;
+    }
+
     const expBtn = ev.target.closest("[data-expand]");
     if (expBtn) {
       const id = expBtn.dataset.expand;
@@ -1183,9 +1278,9 @@
       return;
     }
 
-    if (ev.target.id === "btn-open-hidden-from-foot") {
-      renderHiddenModal();
-      $("modal-hidden").hidden = false;
+    if (ev.target.id === "btn-open-providers-from-foot") {
+      renderProvidersModal();
+      $("modal-providers").hidden = false;
       return;
     }
 
@@ -1226,8 +1321,13 @@
     try {
       sse?.close();
       sse = new EventSource("./api/events");
+      sse.addEventListener("hello", () => {
+        state.sseConnected = true;
+        renderHeaderAndControls();
+      });
       sse.addEventListener("change", triggerLiveReload);
       sse.onerror = () => {
+        state.sseConnected = false;
         sse?.close();
         sse = null;
         clearTimeout(sseReconnectTimer);
@@ -1236,10 +1336,10 @@
     } catch {}
   }
 
-  loadSnapshot();
+  // Always fetch live fresh upstream data on initial open & when returning to this tab
+  loadSnapshot({ live: true });
   connectEvents();
 
-  // Fast 5s local fallback poll while tab is visible (pure local memory read, zero upstream traffic unless quotas changed)
   setInterval(() => {
     if (!document.hidden && !state.refreshingAll && state.refreshingKeys.size === 0) {
       loadSnapshot();
@@ -1247,6 +1347,8 @@
   }, 5_000);
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) triggerLiveReload();
+    if (!document.hidden && !state.refreshingAll && state.refreshingKeys.size === 0) {
+      loadSnapshot({ live: true });
+    }
   });
 })();
