@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>积分到期 · Magpie Usage Reminder</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-title-row">
+          <h1 id="page-title">积分与到期总览</h1>
+          <span class="chip chip-node" id="node-badge">本机</span>
+          <span class="chip chip-muted" id="updated-at">加载中...</span>
+        </div>
+        <p class="brand-sub" id="page-sub">统一查看全账号分批积分到期、周期限额与钱包余额；单号强刷零宿主重启，不影响在跑 AI 请求。</p>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-primary" id="btn-refresh-all">
+          <span class="spin-dot" hidden></span>
+          <span class="btn-text">全量刷新明细</span>
+        </button>
+        <button type="button" class="btn" id="btn-copy-md">复制 Markdown</button>
+        <button type="button" class="btn" id="btn-remotes">多机汇总 <span class="badge-inline" id="remote-count" hidden>0</span></button>
+        <button type="button" class="btn" id="btn-hidden-mgr">过滤与隐藏 <span class="badge-inline" id="hidden-count">0</span></button>
+      </div>
+    </header>
+
+    <section class="buckets" id="buckets-row" aria-label="到期时间桶">
+      <button type="button" class="bucket-card" data-bucket="h24">
+        <div class="bucket-head">
+          <span class="bucket-label">24 小时内到期</span>
+          <span class="bucket-tag tag-danger" id="b-h24-acc">0 个号</span>
+        </div>
+        <div class="bucket-main num" id="b-h24-perm">0</div>
+        <div class="bucket-sub" id="b-h24-sub">永久过期 · 周期重置 0</div>
+      </button>
+
+      <button type="button" class="bucket-card" data-bucket="d3">
+        <div class="bucket-head">
+          <span class="bucket-label">3 天内到期</span>
+          <span class="bucket-tag tag-warn" id="b-d3-acc">0 个号</span>
+        </div>
+        <div class="bucket-main num" id="b-d3-perm">0</div>
+        <div class="bucket-sub" id="b-d3-sub">永久过期 · 周期重置 0</div>
+      </button>
+
+      <button type="button" class="bucket-card" data-bucket="d7">
+        <div class="bucket-head">
+          <span class="bucket-label">7 天内到期</span>
+          <span class="bucket-tag" id="b-d7-acc">0 个号</span>
+        </div>
+        <div class="bucket-main num" id="b-d7-perm">0</div>
+        <div class="bucket-sub" id="b-d7-sub">永久过期 · 周期重置 0</div>
+      </button>
+
+      <button type="button" class="bucket-card" data-bucket="d30">
+        <div class="bucket-head">
+          <span class="bucket-label">30 天内到期</span>
+          <span class="bucket-tag" id="b-d30-acc">0 个号</span>
+        </div>
+        <div class="bucket-main num" id="b-d30-perm">0</div>
+        <div class="bucket-sub" id="b-d30-sub">永久过期 · 周期重置 0</div>
+      </button>
+    </section>
+
+    <section class="controls">
+      <nav class="tabs" id="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="credits">积分与到期 <span class="tab-n" id="cnt-credits">0</span></button>
+        <button type="button" class="tab" data-tab="timeline">到期时间轴 <span class="tab-n" id="cnt-timeline">0</span></button>
+        <button type="button" class="tab" data-tab="cycle">周期限额 <span class="tab-n" id="cnt-cycle">0</span></button>
+        <button type="button" class="tab" data-tab="balance">余额钱包 <span class="tab-n" id="cnt-balance">0</span></button>
+      </nav>
+
+      <div class="toolbar">
+        <input type="search" id="search-input" class="input" placeholder="搜索账号、供应商、积分包或机器...">
+        <select id="provider-filter" class="select" aria-label="按供应商筛选">
+          <option value="">全部供应商</option>
+        </select>
+        <select id="sort-select" class="select" aria-label="排序方式">
+          <option value="soonest">最近到期优先</option>
+          <option value="expiringAmount">即将过期分数降序</option>
+          <option value="remaining">总剩余降序</option>
+          <option value="provider">按供应商分组</option>
+        </select>
+        <label class="toggle-pill" title="只看永久过期的赠送/签到/加量积分，隐藏月度自动重置额度">
+          <input type="checkbox" id="chk-permanent-only">
+          <span>只看永久过期</span>
+        </label>
+        <label class="toggle-pill" title="自动隐藏超过设定天数未更新的陈旧缓存">
+          <input type="checkbox" id="chk-hide-stale">
+          <span id="lbl-hide-stale">过滤僵尸缓存</span>
+        </label>
+        <label class="toggle-pill" title="自动隐藏登录已失效或已关闭的账号">
+          <input type="checkbox" id="chk-hide-lapsed">
+          <span>过滤失效/停用</span>
+        </label>
+        <button type="button" class="btn btn-sm" id="btn-clear-bucket" hidden>清除时间筛选</button>
+      </div>
+    </section>
+
+    <section id="remote-banner" class="remote-banner" hidden></section>
+
+    <main class="content" id="main-content">
+      <div class="empty-state">正在读取本地 Magpie 额度数据...</div>
+    </main>
+
+    <footer class="filtered-footer" id="filtered-footer" hidden></footer>
+  </div>
+
+  <!-- Modal: Hidden & Filter Management -->
+  <div class="modal-backdrop" id="modal-hidden" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h2>过滤规则与隐藏管理</h2>
+        <button type="button" class="btn btn-sm" data-close-modal="modal-hidden">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label for="input-stale-days">僵尸缓存判定天数（超过该天数未刷新即视为陈旧，0 为不过滤）</label>
+          <div class="inline-group">
+            <input type="number" id="input-stale-days" class="input input-num" min="0" max="365" value="7">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-save-stale">保存天数</button>
+          </div>
+        </div>
+        <div class="section-label">已隐藏的单账号</div>
+        <div id="hidden-accounts-list" class="tag-list"></div>
+        <div class="section-label">已隐藏的供应商</div>
+        <div id="hidden-providers-list" class="tag-list"></div>
+        <div class="section-label">一键隐藏整个供应商</div>
+        <div class="inline-group">
+          <select id="select-hide-provider" class="select"></select>
+          <button type="button" class="btn btn-sm" id="btn-add-hide-provider">隐藏该供应商</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Remote Multi-Magpie Nodes -->
+  <div class="modal-backdrop" id="modal-remotes" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h2>多台 Magpie 跨机汇总</h2>
+        <button type="button" class="btn btn-sm" data-close-modal="modal-remotes">关闭</button>
+      </div>
+      <div class="modal-body">
+        <p class="hint">
+          在其他电脑或服务器（如 Tailscale 组网或局域网）安装本插件后，填入对端插件服务地址（例如 <code>http://100.x.x.x:3477</code>），即可在本页汇总所有机器的账号积分与到期提醒。接口仅返回脱敏额度数据，不含任何登录凭据。
+        </p>
+        <div class="form-row">
+          <label>本机只读快照地址（供其他 Magpie 拉取）</label>
+          <div class="inline-group">
+            <input type="text" id="local-snapshot-url" class="input" readonly>
+            <button type="button" class="btn btn-sm" id="btn-copy-local-url">复制</button>
+          </div>
+        </div>
+        <div class="section-label">添加远端 Magpie 节点</div>
+        <div class="remote-form">
+          <input type="text" id="remote-name" class="input" placeholder="节点名称（如 mamba / 办公室电脑）">
+          <input type="url" id="remote-url" class="input" placeholder="http://100.82.129.5:3477">
+          <div class="inline-group">
+            <button type="button" class="btn btn-sm" id="btn-test-remote">测试连通</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-add-remote">添加节点</button>
+          </div>
+          <div class="hint" id="remote-test-msg"></div>
+        </div>
+        <div class="section-label">已配置节点</div>
+        <div id="remote-nodes-list" class="remote-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Export / Copy Fallback -->
+  <div class="modal-backdrop" id="modal-export" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h2>导出到期清单（Markdown）</h2>
+        <button type="button" class="btn btn-sm" data-close-modal="modal-export">关闭</button>
+      </div>
+      <div class="modal-body">
+        <textarea id="export-textarea" class="export-box" readonly></textarea>
+        <div class="inline-group" style="margin-top:10px;justify-content:flex-end;">
+          <a class="btn btn-sm" id="btn-download-csv" href="./api/export?format=csv" download="magpie-usage-reminder.csv">下载 CSV</a>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-copy-export-box">复制全文</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+</body>
+</html>

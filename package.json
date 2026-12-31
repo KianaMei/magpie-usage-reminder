@@ -1,0 +1,61 @@
+{
+  "name": "magpie-usage-reminder",
+  "version": "0.1.0",
+  "description": "Magpie sidebar page plugin for unified account credits, multi-lot expiry reminders, stale-cache filtering, and non-disruptive per-account live refresh.",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "lib/",
+    "page/",
+    "ui/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node index.mjs --standalone"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "credits",
+    "usage",
+    "expiry",
+    "reminder"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KianaMei/magpie-usage-reminder.git"
+  },
+  "homepage": "https://github.com/KianaMei/magpie-usage-reminder#readme",
+  "bugs": {
+    "url": "https://github.com/KianaMei/magpie-usage-reminder/issues"
+  },
+  "magpie": {
+    "name": "Usage Reminder",
+    "summary": {
+      "en": "Unified sidebar board for all Magpie accounts' credits, multi-lot expiry countdowns (WorkBuddy, Trae CN, Raccoon, and more), stale-cache filtering, and zero-restart per-account live refresh.",
+      "zh": "统一查看所有 Magpie 账号的积分余额与逐笔到期倒计时（支持 WorkBuddy / Trae CN / 商汤小浣熊等分批明细展开），自动过滤停用与陈旧缓存，支持零宿主重启的单号实时强刷。"
+    },
+    "page": {
+      "title": "Usage Reminder",
+      "titles": {
+        "en": "Usage Reminder",
+        "zh": "积分到期",
+        "zh-TW": "積分到期",
+        "ja": "クレジット期限"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3477,
+        "option": "port"
+      }
+    }
+  }
+}
