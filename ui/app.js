@@ -473,11 +473,13 @@
             : "";
 
       const sourceTag =
-        acc.detailSource === "live-adapter"
-          ? `<span class="pill pill-perm">实时明细</span>`
-          : acc.detailSource === "wbplus-cache"
-            ? `<span class="pill pill-reset">Plus明细</span>`
-            : "";
+        acc.detailSource === "quotas-reconciled"
+          ? `<span class="pill pill-warn" title="已按 Magpie 最新 quotas.json 实时扣减，后台正在自动拉取精确明细">实时校准中</span>`
+          : acc.detailSource === "live-adapter"
+            ? `<span class="pill pill-perm">实时明细</span>`
+            : acc.detailSource === "wbplus-cache"
+              ? `<span class="pill pill-reset">Plus明细</span>`
+              : "";
 
       const kindPill = soon
         ? renderDayKindPill(soon, state.prefs.permanentOnly)
@@ -1204,10 +1206,47 @@
     }
   });
 
+  let sse = null;
+  let sseReconnectTimer = null;
+  let loadQueued = false;
+
+  function triggerLiveReload() {
+    if (loadQueued) return;
+    loadQueued = true;
+    setTimeout(() => {
+      loadQueued = false;
+      if (!state.refreshingAll && state.refreshingKeys.size === 0) {
+        loadSnapshot();
+      }
+    }, 150);
+  }
+
+  function connectEvents() {
+    if (typeof EventSource !== "function") return;
+    try {
+      sse?.close();
+      sse = new EventSource("./api/events");
+      sse.addEventListener("change", triggerLiveReload);
+      sse.onerror = () => {
+        sse?.close();
+        sse = null;
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = setTimeout(connectEvents, 5_000);
+      };
+    } catch {}
+  }
+
   loadSnapshot();
+  connectEvents();
+
+  // Fast 5s local fallback poll while tab is visible (pure local memory read, zero upstream traffic unless quotas changed)
   setInterval(() => {
     if (!document.hidden && !state.refreshingAll && state.refreshingKeys.size === 0) {
       loadSnapshot();
     }
-  }, 60_000);
+  }, 5_000);
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) triggerLiveReload();
+  });
 })();

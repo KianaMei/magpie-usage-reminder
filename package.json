@@ -1,6 +1,6 @@
 {
   "name": "magpie-usage-reminder",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Magpie sidebar page plugin for unified account credits, multi-lot expiry reminders, stale-cache filtering, and non-disruptive per-account live refresh.",
   "type": "module",
   "main": "./index.mjs",

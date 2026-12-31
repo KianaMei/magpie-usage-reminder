@@ -10,7 +10,13 @@ import {
   parseTraeEntitlementResponse,
   parseWorkBuddyResourceRows,
 } from "../lib/adapters.mjs";
-import { buildDailySchedule, buildLocalSnapshot, formatExportCsv, formatExportMarkdown } from "../lib/aggregator.mjs";
+import {
+  buildDailySchedule,
+  buildLocalSnapshot,
+  formatExportCsv,
+  formatExportMarkdown,
+  reconcileDetailWithQuotas,
+} from "../lib/aggregator.mjs";
 import { DEFAULT_PREFS, normalizePrefs } from "../lib/prefs.mjs";
 import { startServer } from "../lib/server.mjs";
 
@@ -561,4 +567,161 @@ test("Doubao Chinese credit windows and locally-lapsed Doubao accounts stay in c
   const doubaoWork = snap.accounts.find((a) => a.provider === "doubao-work");
   assert.equal(doubaoWork.category, "credits");
   assert.equal(doubaoWork.isStale, false);
+});
+
+test("reconcileDetailWithQuotas never lets stale details-cache hide newer quotas.json consumption or exhaustion", () => {
+  const staleAt = "2026-12-31T13:05:00.000Z"; // 21:05 UTC+8
+  const freshReadMs = Date.parse("2026-12-31T15:55:00.000Z"); // 23:55 UTC+8
+  const staleDetail = {
+    at: staleAt,
+    source: "live-adapter",
+    unit: "credits",
+    remain: 670,
+    total: 700,
+    used: 30,
+    lots: [
+      { name: "Check-in", remain: 320, unit: "credits", expiresAt: "2026-12-31T15:59:59.000Z", kind: "expire" },
+      { name: "Free Plan", remain: 100, unit: "credits", expiresAt: "2026-12-31T15:59:59.000Z", kind: "reset" },
+      { name: "Bonus Pack", remain: 250, unit: "credits", expiresAt: "2027-01-05T01:41:22.000Z", kind: "expire" },
+    ],
+  };
+
+  // Case 1: exhausted in quotas.json -> immediately zero out lots & remain
+  const exhausted = reconcileDetailWithQuotas(staleDetail, { remain: 0, total: 700, used: 700 }, freshReadMs, freshReadMs);
+  assert.equal(exhausted.reconciled, true);
+  assert.equal(exhausted.needsLiveReconcile, true);
+  assert.equal(exhausted.detail.remain, 0);
+  assert.equal(exhausted.detail.lots.length, 0);
+
+  // Case 2: partially burned down to 260 left (410 spent) -> FIFO deducts from 12-31 lots first, preserves Jan 5 250 lot
+  const partial = reconcileDetailWithQuotas(staleDetail, { remain: 260, total: 700, used: 440 }, freshReadMs, freshReadMs);
+  assert.equal(partial.reconciled, true);
+  assert.equal(partial.needsLiveReconcile, true);
+  assert.equal(partial.detail.remain, 260);
+  assert.equal(partial.detail.lots.length, 2);
+  assert.equal(partial.detail.lots[0].remain, 10);
+  assert.equal(partial.detail.lots[0].expiresAt, "2026-12-31T15:59:59.000Z");
+  assert.equal(partial.detail.lots[1].remain, 250);
+  assert.equal(partial.detail.lots[1].expiresAt, "2027-01-05T01:41:22.000Z");
+
+  // Case 3: live adapter is NEWER than quotas.json -> keep fresher live adapter untouched
+  const freshAdapter = { ...staleDetail, at: "2026-12-31T15:56:00.000Z", remain: 200 };
+  const kept = reconcileDetailWithQuotas(freshAdapter, { remain: 670, total: 700, used: 30 }, freshReadMs, freshReadMs);
+  assert.equal(kept.reconciled, false);
+  assert.equal(kept.detail.remain, 200);
+});
+
+test("server automatically syncs changed account when quotas.json updates and respects cooldown", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-ur-autosync-"));
+  const quotasPath = path.join(tmpDir, "quotas.json");
+  const t1 = Date.parse("2026-12-31T13:00:00Z");
+  const t2 = Date.parse("2026-12-31T14:00:00Z");
+
+  fs.writeFileSync(
+    quotasPath,
+    JSON.stringify({
+      "workbuddy-ai/u1": {
+        at: new Date(t1).toISOString(),
+        quota: {
+          provider: "workbuddy-ai",
+          name: "WorkBuddy AI",
+          user: "u1",
+          windows: [{ name: "Total credits", amount: 100, limit: 650, unit: "credits", resetsAt: "2026-12-31T15:59:59Z" }],
+          readAt: new Date(t1).toISOString(),
+        },
+      },
+    })
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "logins.json"),
+    JSON.stringify([{ id: "1", agent: "plugin:workbuddy-ai", user: "u1", on: true, home: "workbuddy-ai" }])
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "plugin-auth.json"),
+    JSON.stringify({ "workbuddy-ai": { type: "oauth", access: "tok", uid: "uid1" } })
+  );
+
+  let upstreamCalls = 0;
+  let liveRemain = 550;
+  const mockFetch = async () => {
+    upstreamCalls++;
+    return new Response(
+      JSON.stringify({
+        code: 0,
+        data: {
+          Accounts:
+            liveRemain > 0
+              ? [
+                  {
+                    PackageCode: "TCACA_code_053_E7ena9i4Ov",
+                    PackageName: "Check-in Bonus Credits",
+                    CapacityType: 1,
+                    CapacityUnit: "credits",
+                    CycleCapacitySizePrecise: "650",
+                    CycleCapacityRemainPrecise: String(liveRemain),
+                    CycleEndTime: "2026-12-31 23:59:59",
+                    DeductionEndTime: Date.parse("2026-12-31T15:59:59Z"),
+                  },
+                ]
+              : [],
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+  };
+
+  let clock = t1;
+  const srv = await startServer({
+    port: 0,
+    magpieDir: tmpDir,
+    fetchImpl: mockFetch,
+    nowFn: () => clock,
+    autoSyncCooldownMs: 5_000,
+    enableWatch: false,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    // First snapshot triggers initial auto-sync because detailsCache is empty
+    await fetch(`${base}/api/snapshot`);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(upstreamCalls, 1);
+
+    // Now simulate Magpie writing exhausted balance to quotas.json 1 hour later
+    clock = t2;
+    liveRemain = 0;
+    fs.writeFileSync(
+      quotasPath,
+      JSON.stringify({
+        "workbuddy-ai/u1": {
+          at: new Date(t2).toISOString(),
+          quota: {
+            provider: "workbuddy-ai",
+            name: "WorkBuddy AI",
+            user: "u1",
+            windows: [{ name: "Total credits", amount: 650, limit: 650, unit: "credits", resetsAt: "2026-12-31T15:59:59Z" }],
+            readAt: new Date(t2).toISOString(),
+          },
+        },
+      })
+    );
+
+    // Immediate snapshot BEFORE background refresh finishes MUST ALREADY report 0 (never stale 550!)
+    const snapImmediate = await (await fetch(`${base}/api/snapshot`)).json();
+    const accImmediate = snapImmediate.accounts.find((a) => a.key === "workbuddy-ai/u1");
+    assert.equal(accImmediate.summary.remain, 0);
+    assert.equal(accImmediate.dailySchedule.length, 0);
+    assert.equal(accImmediate.reconciled, true);
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(upstreamCalls, 2, "auto-sync must refresh changed account after cooldown");
+
+    // Repeated snapshot within cooldown must NOT trigger extra upstream calls
+    await fetch(`${base}/api/snapshot`);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(upstreamCalls, 2, "cooldown must prevent spamming upstream");
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
